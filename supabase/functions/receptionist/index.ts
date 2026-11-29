@@ -227,6 +227,25 @@ function clean(v: unknown) {
   return /^(n\/?a|none|null|unknown|not (provided|given|mentioned|applicable)|-)?\.?$/i.test(t) ? '' : t;
 }
 
+// Forwarded calls (after hours, from the office phone system) arrive with the
+// office line as caller ID, which Bunnji can't change. Those numbers are never
+// a caller's own: the caller's real number is the one they give Sally.
+function isForwardingNumber(p: unknown, settings: Record<string, string>) {
+  const n = normPhone(p);
+  const list = String(settings['receptionist-forwarding-numbers'] || '0387626779,1300652866')
+    .split(/[,;]/).map(normPhone).filter(Boolean);
+  return !!n && list.includes(n);
+}
+
+// The best number we have for this caller: what they told Sally, else the
+// caller ID when it's really theirs.
+function contactOf(row: any, call: any, settings: Record<string, string>) {
+  const told = normPhone(row?.contact_number);
+  if (told.length === 10) return told;
+  const from = row?.from_number ?? call?.from_number;
+  return isForwardingNumber(from, settings) ? '' : normPhone(from);
+}
+
 function phoneFmt(p: unknown) {
   const n = normPhone(p);
   if (/^04\d{8}$/.test(n)) return `${n.slice(0, 4)} ${n.slice(4, 7)} ${n.slice(7)}`;
@@ -314,7 +333,7 @@ async function scheduleFeedback(sb: SupabaseClient, row: any, settings: Record<s
   if (row.feedback_due_at || row.feedback_sent_at) return;
   const until = settings['receptionist-feedback-until'] || '';
   if (!until || melbDate() > until) return;
-  const mobile = normPhone(row.from_number);
+  const mobile = contactOf(row, null, settings);
   if (!isMobile(mobile)) return;
   if ((row.duration_s || 0) < FEEDBACK_MIN_SECONDS) return;
   const staff = String(settings['receptionist-alert-mobiles'] || '').split(/[,;]/).map(normPhone);
@@ -323,7 +342,8 @@ async function scheduleFeedback(sb: SupabaseClient, row: any, settings: Record<s
   // Once per number per 30 days, however often they ring.
   const since = new Date(Date.now() - 30 * 86400000).toISOString();
   const { data: asked } = await sb.from('receptionist_calls').select('id')
-    .eq('from_number', row.from_number).not('feedback_due_at', 'is', null)
+    .or(`contact_number.eq.${mobile},from_number.eq.${toE164(mobile)}`)
+    .not('feedback_due_at', 'is', null)
     .gte('created_at', since).limit(1);
   if (asked && asked.length) return;
   await upsertCall(sb, row.call_id, { feedback_due_at: feedbackDueAt().toISOString() });
@@ -333,16 +353,16 @@ async function sendDueFeedback(sb: SupabaseClient, settings: Record<string, stri
   const h = melbHour();
   if (h < 8 || h >= 20) return { sent: 0, reason: 'outside 8am-8pm' };
   const { data } = await sb.from('receptionist_calls')
-    .select('call_id, from_number, analysis, message')
+    .select('call_id, from_number, contact_number, contact_name, analysis, message')
     .is('feedback_sent_at', null).not('feedback_due_at', 'is', null)
     .lte('feedback_due_at', new Date().toISOString()).limit(20);
   let sent = 0;
   for (const c of data || []) {
-    const mobile = normPhone(c.from_number);
+    const mobile = contactOf(c, null, settings);
     // Claim it first so an overlapping sweep can't text twice.
     await upsertCall(sb, c.call_id, { feedback_sent_at: new Date().toISOString() });
     if (!isMobile(mobile) || await isOptedOut(sb, mobile)) continue;
-    const first = firstName(clean(c.analysis?.caller_name) || c.message?.name || '').replace(/[^A-Za-z'-]/g, '');
+    const first = firstName(clean(c.analysis?.caller_name) || c.message?.name || c.contact_name || '').replace(/[^A-Za-z'-]/g, '');
     const hi = first && first.length <= 12 ? `Hi ${first}, thanks` : 'Thanks';
     const body = (settings['receptionist-feedback-sms'] ||
       '{hi} for calling Dr Drapes. How did Sally, our new AI assistant, go? Reply with a score out of 10 and any feedback. Reply STOP to opt out')
@@ -377,9 +397,10 @@ async function handleInboundSms(sb: SupabaseClient, form: URLSearchParams) {
   const settings = await settingsMap(sb);
   const since = new Date(Date.now() - 14 * 86400000).toISOString();
   const { data: calls } = await sb.from('receptionist_calls')
-    .select('call_id, from_number, summary, analysis, feedback_reply, feedback_sent_at, started_at')
+    .select('call_id, from_number, contact_number, summary, analysis, feedback_reply, feedback_sent_at, started_at')
     .gte('created_at', since).order('created_at', { ascending: false }).limit(50);
-  const call = (calls || []).find((c: any) => normPhone(c.from_number) === from && c.feedback_sent_at);
+  const call = (calls || []).find((c: any) => c.feedback_sent_at
+    && (normPhone(c.contact_number) === from || normPhone(c.from_number) === from));
 
   let subject = `Text reply from ${phoneFmt(from)}`;
   let intro = 'A text came in to Sally\'s number.';
@@ -413,13 +434,17 @@ function inBackground(p: Promise<unknown>) {
 
 // ----------------------------------------------------------- inbound webhook
 
-async function onInbound(sb: SupabaseClient, inbound: any) {
-  const from = normPhone(inbound?.from_number);
+async function onInbound(sb: SupabaseClient, inbound: any, settings: Record<string, string>) {
+  const forwarded = isForwardingNumber(inbound?.from_number, settings);
+  const from = forwarded ? '' : normPhone(inbound?.from_number);
   const vars: Record<string, string> = {
     current_time_melbourne: melbNow(),
     caller_known: 'no',
     caller_first_name: '',
     caller_job_summary: '',
+    // 'no' when the call came through the office forward (or the number is
+    // withheld): Sally then asks for their name and best number.
+    caller_number_known: from.length === 10 ? 'yes' : 'no',
   };
   if (from.length === 10) {
     const { data } = await sb.rpc('receptionist_jobs_for_phone', { p_phone: from });
@@ -439,16 +464,56 @@ async function onInbound(sb: SupabaseClient, inbound: any) {
 
 // --------------------------------------------------------- custom functions
 
-async function fnFindCallerJobs(sb: SupabaseClient, call: any) {
-  const from = normPhone(call?.from_number);
+// The caller's name and best number, asked for early on forwarded calls. A
+// booking is only recognised when the name matches the booking on that
+// number: a number on its own could be anyone's.
+const nameTokens = (n: unknown) => String(n ?? '').toLowerCase()
+  .replace(/[^a-z' -]/g, ' ').split(/[\s,&]+/).filter((t) => t.length >= 2);
+
+async function fnIdentifyCaller(sb: SupabaseClient, call: any, args: any) {
+  const name = String(args?.name ?? '').trim();
+  const phone = normPhone(args?.phone);
+  await upsertCall(sb, call.call_id, {
+    from_number: call?.from_number, to_number: call?.to_number,
+    contact_name: name || null, contact_number: phone.length === 10 ? phone : null,
+  });
+  if (phone.length !== 10) {
+    return { saved: true, recognised: false, reason: 'That number does not look complete. Read it back and check it once; it should be 10 digits starting with 0.' };
+  }
+  const { data, error } = await sb.rpc('receptionist_jobs_for_phone', { p_phone: phone });
+  if (error) return { saved: true, recognised: false };
+  const jobs = (data || []) as any[];
+  if (!jobs.length) return { saved: true, recognised: false, new_customer: true };
+  const given = nameTokens(name);
+  const match = jobs.filter((j) => {
+    const onFile = nameTokens(j.customer_name);
+    return given.some((t) => t.length >= 3 && onFile.includes(t));
+  });
+  if (!match.length) {
+    // Same answer as a new customer: nothing about who's on file is given away.
+    return { saved: true, recognised: false, reason: 'No booking matches that name and number together. If they are asking about an existing order, ask for the job or quote number and surname and use find_job.' };
+  }
+  await upsertCall(sb, call.call_id, { matched_job_ids: match.map((j) => j.id) });
+  return { saved: true, recognised: true, first_name: firstName(match[0].customer_name), jobs: match.map(describeJob) };
+}
+
+async function fnFindCallerJobs(sb: SupabaseClient, call: any, settings: Record<string, string>) {
+  const row = await getCall(sb, call.call_id);
+  const from = contactOf(row, call, settings);
   if (from.length !== 10) {
-    return { found: false, reason: 'The caller ID is withheld, so ask for their job number and surname instead.' };
+    return { found: false, reason: 'We do not have their number yet. Ask for their name and best number, then use identify_caller.' };
+  }
+  if (row?.contact_number) {
+    // A number they told us: only bookings already matched to their name.
+    const ids = row.matched_job_ids || [];
+    if (!ids.length) return { found: false, reason: 'No booking matched their name and number. Ask for the job or quote number and surname, then use find_job.' };
   }
   const { data, error } = await sb.rpc('receptionist_jobs_for_phone', { p_phone: from });
   if (error) return { found: false, reason: 'Lookup is unavailable right now. Offer to take a message.' };
-  const jobs = (data || []) as any[];
+  let jobs = (data || []) as any[];
+  if (row?.contact_number) jobs = jobs.filter((j) => (row.matched_job_ids || []).includes(j.id));
   if (!jobs.length) {
-    return { found: false, reason: 'No jobs are on file for the number they are calling from. Ask for their job number and surname, or whether it might be under a different number.' };
+    return { found: false, reason: 'No jobs are on file for that number. Ask for their job number and surname, or whether it might be under a different number.' };
   }
   await upsertCall(sb, call.call_id, { matched_job_ids: jobs.map((j) => j.id) });
   return { found: true, jobs: jobs.map(describeJob) };
@@ -486,7 +551,7 @@ async function fnSendQuoteLink(sb: SupabaseClient, call: any, args: any, setting
   const sent = row?.sms_sent || 0;
   if (sent >= MAX_SMS) return { sent: false, reason: 'The link has already been sent on this call.' };
 
-  const caller = normPhone(call?.from_number);
+  const caller = contactOf(row, call, settings);
   const asked = normPhone(args?.mobile);
   const to = isMobile(asked) ? asked : (isMobile(caller) ? caller : '');
   if (!to) {
@@ -519,9 +584,12 @@ async function fnSendQuoteLink(sb: SupabaseClient, call: any, args: any, setting
 }
 
 async function fnTakeMessage(sb: SupabaseClient, call: any, args: any, settings: Record<string, string>) {
+  const row = await getCall(sb, call.call_id);
+  const given = normPhone(args?.callback_number);
   const message = {
-    name: String(args?.name ?? '').trim(),
-    callback_number: normPhone(args?.callback_number) || normPhone(call?.from_number),
+    name: String(args?.name ?? '').trim() || row?.contact_name || '',
+    // Never the office line: a callback there would ring ourselves.
+    callback_number: (given && !isForwardingNumber(given, settings) ? given : '') || contactOf(row, call, settings),
     reason: String(args?.reason ?? '').trim(),
     urgency: String(args?.urgency ?? 'normal').trim(),
     best_time: String(args?.best_time ?? '').trim(),
@@ -592,7 +660,7 @@ async function onCallEvent(sb: SupabaseClient, event: string, call: any, setting
 
   const row = await getCall(sb, callId);
   if (!row) return json({ ok: true });
-  const caller = normPhone(row.from_number) || 'withheld number';
+  const caller = contactOf(row, call, settings) || (isForwardingNumber(row.from_number, settings) ? 'via office line' : 'withheld number');
   try { await scheduleFeedback(sb, row, settings); }
   catch (e) { console.error('feedback schedule failed', e); }
 
@@ -625,14 +693,14 @@ async function onCallEvent(sb: SupabaseClient, event: string, call: any, setting
   const flag = row.callback_requested ? 'CALL BACK · ' : '';
   const a = row.analysis || {};
   const m = row.message || {};
-  const who = clean(a.caller_name) || clean(m.name) || 'Caller';
+  const who = clean(a.caller_name) || clean(m.name) || clean(row.contact_name) || 'Caller';
   const urgent = /urgent/i.test(String(a.urgency || m.urgency || ''));
   const line = (label: string, val: unknown) => clean(val)
     ? `<tr><td style="padding:4px 12px 4px 0;color:#666;vertical-align:top;white-space:nowrap">${label}</td><td style="padding:4px 0">${escapeHtml(val)}</td></tr>` : '';
   const html = `
     <div style="font-family:Arial,Helvetica,sans-serif;color:#222;max-width:680px">
       <p style="font-size:16px;margin:0 0 4px"><b>${urgent ? '<span style="color:#b91c1c">URGENT · </span>' : ''}${row.callback_requested ? '<span style="color:#b91c1c">CALL BACK · </span>' : ''}${escapeHtml(who)}</b></p>
-      <p style="margin:0 0 14px;color:#666">${escapeHtml(phoneFmt(m.callback_number || row.from_number))} · ${escapeHtml(melbTime(row.started_at))}${mins ? ' · ' + mins : ''}</p>
+      <p style="margin:0 0 14px;color:#666">${escapeHtml(m.callback_number ? phoneFmt(m.callback_number) : (contactOf(row, call, settings) ? phoneFmt(contactOf(row, call, settings)) : caller))} · ${escapeHtml(melbTime(row.started_at))}${mins ? ' · ' + mins : ''}</p>
       <table style="border-collapse:collapse;font-size:14px;margin-bottom:12px">
         ${line('Caller', a.caller_type)}
         ${line('Why they called', a.reason)}
@@ -680,9 +748,9 @@ Deno.serve(async (req) => {
   try { body = await req.json(); } catch { return json({ error: 'bad json' }, 400); }
 
   try {
-    if (body.event === 'call_inbound') return await onInbound(sb, body.call_inbound);
-
     const settings = await settingsMap(sb);
+
+    if (body.event === 'call_inbound') return await onInbound(sb, body.call_inbound, settings);
 
     if (body.event === 'feedback_tick') return json(await sendDueFeedback(sb, settings));
 
@@ -695,7 +763,8 @@ Deno.serve(async (req) => {
       const args = body.args || {};
       let out: unknown;
       switch (body.name) {
-        case 'find_caller_jobs': out = await fnFindCallerJobs(sb, call); break;
+        case 'identify_caller': out = await fnIdentifyCaller(sb, call, args); break;
+        case 'find_caller_jobs': out = await fnFindCallerJobs(sb, call, settings); break;
         case 'find_job': out = await fnFindJob(sb, call, args); break;
         case 'send_quote_link': out = await fnSendQuoteLink(sb, call, args, settings); break;
         case 'take_message': out = await fnTakeMessage(sb, call, args, settings); break;
