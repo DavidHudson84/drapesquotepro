@@ -335,6 +335,8 @@
     .e-pill.urgent { background: #b91c1c; color: #fff; }
     .e-pill.handled { background: #d1fae5; color: #065f46; }
     .e-pill.info { background: #e0f2f1; color: #0f5e56; text-transform: none; letter-spacing: 0; }
+    .call-feedback { margin-top: 10px; padding: 10px 12px; background: #f0fdf4; border-left: 3px solid var(--green); border-radius: var(--r-sm); font-size: 13.5px; }
+    .call-feedback.low { background: #fef2f2; border-left-color: var(--red); }
     .call-msg { margin-top: 10px; padding: 10px 12px; background: #fff7ed; border-radius: var(--r-sm); font-size: 13.5px; }
     .call-transcript pre { white-space: pre-wrap; font-family: inherit; font-size: 13px; color: var(--ink); background: #f8f9fc; padding: 10px 12px; border-radius: var(--r-sm); max-height: 360px; overflow: auto; }
     .call-turns { background: #f8f9fc; padding: 10px 12px; border-radius: var(--r-sm); max-height: 420px; overflow: auto; margin-top: 6px; }
@@ -1677,7 +1679,7 @@
         const since = new Date(Date.now() - 90 * 86400000).toISOString();
         const { data, error } = await sb
           .from('receptionist_calls')
-          .select('id, call_id, analysis, from_number, started_at, created_at, duration_s, summary, sentiment, message, callback_requested, handled_at, handled_by, sms_sent, matched_job_ids, recording_url, transcript')
+          .select('id, call_id, analysis, feedback_sent_at, feedback_reply, feedback_score, feedback_at, from_number, started_at, created_at, duration_s, summary, sentiment, message, callback_requested, handled_at, handled_by, sms_sent, matched_job_ids, recording_url, transcript')
           .neq('call_id', 'test_call')
           .gte('created_at', since)
           .order('created_at', { ascending: false })
@@ -3091,10 +3093,19 @@
 
         const isOpen = (c) => c.callback_requested && !c.handled_at;
         const f = route.callFilter || (list.some(isOpen) ? 'callback' : 'all');
-        const filtered = list.filter((c) => f === 'all' ? true : f === 'callback' ? isOpen(c) : !!c.handled_at);
-        const counts = { callback: list.filter(isOpen).length, handled: list.filter((c) => c.handled_at).length };
-        const chips = [['callback', 'Needs callback'], ['handled', 'Handled'], ['all', 'All calls']].map(([k, l]) =>
-          `<span class="chip ${f === k ? 'active' : ''}" data-callf="${k}">${l}${k !== 'all' && counts[k] ? ' (' + counts[k] + ')' : ''}</span>`).join('');
+        const hasFeedback = (c) => !!c.feedback_reply;
+        const filtered = list.filter((c) => f === 'all' ? true : f === 'callback' ? isOpen(c)
+          : f === 'feedback' ? hasFeedback(c) : !!c.handled_at);
+        const counts = {
+          callback: list.filter(isOpen).length,
+          handled: list.filter((c) => c.handled_at).length,
+          feedback: list.filter(hasFeedback).length,
+        };
+        // Average of the scored replies, shown on the Feedback chip.
+        const scoredFb = list.filter((c) => c.feedback_score !== null && c.feedback_score !== undefined);
+        const avgFb = scoredFb.length ? (scoredFb.reduce((s, c) => s + c.feedback_score, 0) / scoredFb.length) : null;
+        const chips = [['callback', 'Needs callback'], ['feedback', 'Feedback'], ['handled', 'Handled'], ['all', 'All calls']].map(([k, l]) =>
+          `<span class="chip ${f === k ? 'active' : ''}" data-callf="${k}">${l}${k !== 'all' && counts[k] ? ' (' + counts[k] + (k === 'feedback' && avgFb !== null ? ' · avg ' + avgFb.toFixed(1) + '/10' : '') + ')' : ''}</span>`).join('');
 
         const refs = await db.jobRefs([...new Set(list.flatMap((c) => c.matched_job_ids || []))]);
         const fmtPhone = (p) => {
@@ -3151,6 +3162,13 @@
           if (clean(a.caller_type)) pills.push(`<span class="e-pill info">${escapeHtml(a.caller_type)}</span>`);
           if (c.handled_at) pills.push('<span class="e-pill handled">Handled</span>');
           if (c.sms_sent) pills.push('<span class="e-pill info">Quote link texted</span>');
+          if (c.feedback_reply) {
+            const sc = c.feedback_score;
+            const cls = sc === null || sc === undefined ? 'info' : (sc <= 6 ? 'callback' : 'handled');
+            pills.push(`<span class="e-pill ${cls}">Feedback${sc === null || sc === undefined ? '' : ' ' + sc + '/10'}</span>`);
+          } else if (c.feedback_sent_at) {
+            pills.push('<span class="e-pill info">Feedback asked</span>');
+          }
           const jobs = (c.matched_job_ids || []).filter((id) => refs[id]).map((id) =>
             `<a href="#" data-openjob="${id}" style="font-weight:600">${escapeHtml(refs[id])}</a>`).join(', ');
           return `
@@ -3169,6 +3187,11 @@
                 ${clean(a.action_needed) ? `<div style="margin-top:4px;color:#b45309"><strong>Action needed:</strong> ${escapeHtml(a.action_needed)}</div>` : ''}
               </div>` : ''}
               <div class="e-desc">${escapeHtml(c.summary || (c.started_at ? 'Summary not ready yet.' : 'No summary.'))}</div>
+              ${c.feedback_reply ? `<div class="call-feedback ${c.feedback_score !== null && c.feedback_score !== undefined && c.feedback_score <= 6 ? 'low' : ''}">
+                <strong>Caller feedback${c.feedback_score !== null && c.feedback_score !== undefined ? ' · ' + c.feedback_score + '/10' : ''}:</strong>
+                ${escapeHtml(c.feedback_reply).replace(/\n/g, '<br/>')}
+                ${c.feedback_at ? `<div class="e-meta" style="margin-top:4px">Replied ${escapeHtml(new Date(c.feedback_at).toLocaleString('en-AU', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }))}</div>` : ''}
+              </div>` : ''}
               ${m && m.reason ? `<div class="call-msg"><strong>Message:</strong> ${escapeHtml(m.reason)}${m.best_time ? `<br/><strong>Best time:</strong> ${escapeHtml(m.best_time)}` : ''}</div>` : ''}
               ${c.handled_at ? `<div class="e-meta" style="margin-top:8px">Handled ${escapeHtml(new Date(c.handled_at).toLocaleString('en-AU', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }))}${c.handled_by ? ' by ' + escapeHtml(c.handled_by) : ''}</div>` : ''}
               ${c.recording_url ? `<div style="margin-top:10px"><audio controls preload="none" src="${escapeAttr(c.recording_url)}" style="width:100%;max-width:420px"></audio></div>` : ''}
@@ -3178,7 +3201,7 @@
                 ${c.handled_at ? `<button class="btn btn-secondary" data-callreopen="${c.id}">Reopen</button>` : ''}
               </div>
             </div>`;
-        }).join('') : `<div class="empty-card"><h3>${f === 'callback' ? 'No callbacks waiting' : 'No calls yet'}</h3><p>Calls answered by Sally, the AI receptionist, appear here with a summary, recording and transcript.</p></div>`;
+        }).join('') : `<div class="empty-card"><h3>${f === 'callback' ? 'No callbacks waiting' : f === 'feedback' ? 'No feedback yet' : 'No calls yet'}</h3><p>Calls answered by Sally, the AI receptionist, appear here with a summary, recording and transcript.</p></div>`;
 
         callBadge.set(counts.callback);
 
