@@ -43,6 +43,17 @@ function phone(p: unknown) {
 }
 
 // Retell sends 'N/A', 'none' and the like for fields that didn't come up.
+// Forwarded calls arrive with the office line as caller ID; the caller's own
+// number is the one they gave Sally (contact_number).
+const OFFICE = ['0387626779', '1300652866'];
+function callerNumber(c: any) {
+  const d = (p: unknown) => { const x = String(p ?? '').replace(/\D/g, ''); return /^61[2-478]\d{8}$/.test(x) ? '0' + x.slice(2) : x; };
+  const own = d(c.message?.callback_number) || d(c.contact_number);
+  if (own) return phone(own);
+  const from = d(c.from_number);
+  return OFFICE.includes(from) ? 'Via office line' : phone(from);
+}
+
 function clean(v: unknown) {
   const t = String(v ?? '').trim();
   return /^(n\/?a|none|null|unknown|not (provided|given|mentioned|applicable)|-)?\.?$/i.test(t) ? '' : t;
@@ -64,7 +75,7 @@ function row(c: any, jobRefs: Record<string, string>) {
     <tr>
       <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;vertical-align:top;white-space:nowrap;color:#555">${esc(when(c.started_at || c.created_at))}</td>
       <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;vertical-align:top;white-space:nowrap">
-        ${clean(a.caller_name) || m?.name ? `<b>${esc(clean(a.caller_name) || m.name)}</b><br/>` : ''}${esc(phone(m?.callback_number || c.from_number))}${clean(a.suburb) ? `<br/><span style="color:#666">${esc(a.suburb)}</span>` : ''}
+        ${clean(a.caller_name) || m?.name || c.contact_name ? `<b>${esc(clean(a.caller_name) || m?.name || c.contact_name)}</b><br/>` : ''}${esc(callerNumber(c))}${clean(a.suburb) ? `<br/><span style="color:#666">${esc(a.suburb)}</span>` : ''}
       </td>
       <td style="padding:10px 8px;border-bottom:1px solid #e5e7eb;vertical-align:top">
         ${tags.length ? `<div style="font-size:12px;margin-bottom:4px">${tags.join(' · ')}</div>` : ''}
@@ -103,7 +114,7 @@ Deno.serve(async (req) => {
     const hours = Number(body.hours) > 0 ? Number(body.hours) : (dow === 'Mon' ? 72 : 24);
     const since = new Date(now.getTime() - hours * 3600 * 1000).toISOString();
 
-    const cols = 'id, call_id, analysis, from_number, started_at, created_at, duration_s, summary, message, callback_requested, handled_at, sms_sent, matched_job_ids, recording_url';
+    const cols = 'id, call_id, analysis, from_number, contact_number, contact_name, started_at, created_at, duration_s, summary, message, callback_requested, handled_at, sms_sent, matched_job_ids, recording_url';
     const [{ data: recent, error: e1 }, { data: open, error: e2 }] = await Promise.all([
       sb.from('receptionist_calls').select(cols).eq('company_id', COMPANY_ID)
         .gte('created_at', since).neq('call_id', 'test_call').order('created_at'),

@@ -25,6 +25,17 @@ function esc(s: unknown) {
   ));
 }
 
+// Forwarded calls arrive with the office line as caller ID; the caller's own
+// number is the one they gave Sally (contact_number).
+const OFFICE = ['0387626779', '1300652866'];
+function callerNumber(c: any) {
+  const d = (p: unknown) => { const x = String(p ?? '').replace(/\D/g, ''); return /^61[2-478]\d{8}$/.test(x) ? '0' + x.slice(2) : x; };
+  const own = d(c.message?.callback_number) || d(c.contact_number);
+  if (own) return phone(own);
+  const from = d(c.from_number);
+  return OFFICE.includes(from) ? 'Via office line' : phone(from);
+}
+
 function clean(v: unknown) {
   const t = String(v ?? '').trim();
   return /^(n\/?a|none|null|unknown|not (provided|given|mentioned|applicable)|-)?\.?$/i.test(t) ? '' : t;
@@ -59,7 +70,7 @@ const h = (t: string) => `<p style="font-size:15px;font-weight:700;margin:22px 0
 
 function callLine(c: any, extra = '') {
   const a = c.analysis || {};
-  const who = clean(a.caller_name) || c.message?.name || phone(c.from_number);
+  const who = clean(a.caller_name) || c.message?.name || c.contact_name || callerNumber(c);
   const what = clean(a.reason) || c.summary || 'No summary.';
   return `<tr>
     <td style="padding:8px;border-bottom:1px solid #e5e7eb;vertical-align:top;white-space:nowrap;color:#555;font-size:13px">${esc(when(c.started_at || c.created_at))}</td>
@@ -85,7 +96,7 @@ Deno.serve(async (req) => {
     const start = new Date(end.getTime() - days * 86400000);
     const since = start.toISOString();
 
-    const cols = 'id, call_id, from_number, started_at, created_at, duration_s, summary, sentiment, analysis, message, callback_requested, handled_at, sms_sent, matched_job_ids, disconnection_reason, feedback_due_at, feedback_sent_at, feedback_reply, feedback_score, feedback_at';
+    const cols = 'id, call_id, from_number, contact_number, contact_name, started_at, created_at, duration_s, summary, sentiment, analysis, message, callback_requested, handled_at, sms_sent, matched_job_ids, disconnection_reason, feedback_due_at, feedback_sent_at, feedback_reply, feedback_score, feedback_at';
     const [{ data: callData, error: e1 }, { data: fbData, error: e2 }, { data: optData }, { data: openData }, { data: setting }] = await Promise.all([
       sb.from('receptionist_calls').select(cols).eq('company_id', COMPANY_ID)
         .gte('created_at', since).neq('call_id', 'test_call').order('created_at'),
