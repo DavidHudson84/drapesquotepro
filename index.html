@@ -1679,7 +1679,7 @@
         const since = new Date(Date.now() - 90 * 86400000).toISOString();
         const { data, error } = await sb
           .from('receptionist_calls')
-          .select('id, call_id, analysis, feedback_sent_at, feedback_reply, feedback_score, feedback_at, from_number, started_at, created_at, duration_s, summary, sentiment, message, callback_requested, handled_at, handled_by, sms_sent, matched_job_ids, recording_url, transcript')
+          .select('id, call_id, analysis, contact_number, contact_name, feedback_sent_at, feedback_reply, feedback_score, feedback_at, from_number, started_at, created_at, duration_s, summary, sentiment, message, callback_requested, handled_at, handled_by, sms_sent, matched_job_ids, recording_url, transcript')
           .neq('call_id', 'test_call')
           .gte('created_at', since)
           .order('created_at', { ascending: false })
@@ -3154,7 +3154,12 @@
           const st = isOpen(c) ? 'callback' : (c.handled_at ? 'handled' : 'info');
           const ts = c.started_at || c.created_at;
           const when = ts ? new Date(ts).toLocaleString('en-AU', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : '';
-          const num = fmtPhone((m && m.callback_number) || c.from_number);
+          // Forwarded calls arrive as the office line; the number the caller
+          // gave Sally is theirs.
+          const office = ['0387626779', '1300652866'];
+          const fromD = String(c.from_number || '').replace(/\D/g, '').replace(/^61(?=[2-478]\d{8}$)/, '0');
+          const num = fmtPhone((m && m.callback_number) || c.contact_number || (office.includes(fromD) ? '' : c.from_number));
+          const viaOffice = !num && office.includes(fromD);
           const mins = c.duration_s ? ` · ${Math.max(1, Math.round(c.duration_s / 60))} min` : '';
           const pills = [];
           if (st === 'callback') pills.push('<span class="e-pill callback">Call back</span>');
@@ -3175,8 +3180,8 @@
             <div class="enq-card s-${st}">
               <div class="e-top">
                 <div>
-                  <div class="e-name">${escapeHtml(clean(a.caller_name) || (m && m.name) || 'Caller')} ${pills.join(' ')}</div>
-                  <div class="e-meta">${num ? `<a href="tel:${escapeAttr(num.replace(/\s/g, ''))}">${escapeHtml(num)}</a>` : 'Number withheld'}${escapeHtml(mins)}${clean(a.suburb) ? ' · ' + escapeHtml(a.suburb) : ''}</div>
+                  <div class="e-name">${escapeHtml(clean(a.caller_name) || (m && m.name) || c.contact_name || 'Caller')} ${pills.join(' ')}</div>
+                  <div class="e-meta">${num ? `<a href="tel:${escapeAttr(num.replace(/\s/g, ''))}">${escapeHtml(num)}</a>` : (viaOffice ? 'Via office line, no number given' : 'Number withheld')}${escapeHtml(mins)}${clean(a.suburb) ? ' · ' + escapeHtml(a.suburb) : ''}</div>
                   ${jobs ? `<div class="e-meta">Matched to ${jobs}</div>` : (clean(a.job_number) ? `<div class="e-meta">Job mentioned: ${escapeHtml(a.job_number)}</div>` : '')}
                 </div>
                 <div class="e-when">${escapeHtml(when)}</div>
